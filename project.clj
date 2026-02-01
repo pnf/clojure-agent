@@ -6,5 +6,6 @@
   :dependencies [[org.clojure/clojure "1.12.2"]
                  [com.openai/openai-java "4.8.0"]
                  [org.clojure/data.json "2.5.1"]
+                 [org.clojure/core.async "1.8.741"]
                  ]
   :repl-options {:init-ns clajent.core})

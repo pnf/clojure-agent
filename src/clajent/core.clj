@@ -1,5 +1,6 @@
 (ns clajent.core
   (:require    [clojure.data.json :as json]
+               [clojure.core.async :as async]
                [clajent.keys])
   (:import (com.openai.client OpenAIClient)
            [com.openai.client.okhttp OpenAIOkHttpClient]
@@ -94,7 +95,7 @@
 ; Useful for capturing a complex response object to decode in the repl
 (def resp (atom nil))
 
-(defn- dispatch [function-tools  ^ResponseFunctionToolCall ftc]
+(defn- dispatch [function-tools emit ^ResponseFunctionToolCall ftc]
   ; Dispatch a function tool call from the model to the implementation function
   ;(reset! resp ftc)
   (let [arg-map (-> ftc .arguments json/read-str)           ; extract map of parm name to arg value
@@ -102,9 +103,9 @@
         ft (some #(if (= (:name %) nme) %)  function-tools) ; lookup the function tool by name
         {params :params fn :impl} ft                        ; extract implementation and param meta data
         args (map #(get arg-map (:name %)) params)          ; get arguments in correct order for the implementation
-        _ (println "Evaluating:" nme args)
+        _ (emit "Evaluating:" nme args)
         res (apply fn args)                                 ; actually call the function
-        _ (println "   -->" res)
+        _ (emit "   -->" res)
         ]
     (json/write-str res)                                    ; send it back as json
     )
@@ -112,7 +113,13 @@
 
 ; Agentic loop
 (defn process [initial-prompt function-tools interactive & {:keys [:max-iterations max-iteration
-                                                                   :model model]}]
+                                                                   :model model
+                                                                   :channels channels]}]
+  (let [[in out] (or channels [nil nil])
+        emit    (if out
+                  (fn [& args] (async/>!! out (apply str (interpose " " (map str args)))))
+                  (fn [& args] (apply println args)))
+        consume (if in (fn [] (async/<!! in)) read-line)]
   (loop [context [(user-prompt (str initial-prompt "\nWhen you are done, end your output with the string \"__DONE__\""))]
          iter (or max-iteration 10)
          ]
@@ -121,13 +128,13 @@
                           (newParamsBuilder (or model "openai/gpt-4o-mini"))
                           (map :tool-object function-tools))
                   (ResponseCreateParams$Input/ofResponse context))
-          _ (println "Thinking ...")
+          _ (emit "Thinking ...")
           ^Response response (try (-> client
                                       (.responses)          ; get response service from the client
                                       (.create (.build builder)) ; build params and send to service
                                       )
                                   (catch BadRequestException e
-                                    (println "Error" (.body e))
+                                    (emit "Error" (.body e))
                                     (throw e)
                                     ))
 
@@ -143,7 +150,7 @@
                                         (ResponseInputItem/ofFunctionCallOutput
                                           (.. (ResponseInputItem$FunctionCallOutput/builder)
                                               (callId (.callId fc))
-                                              (output (dispatch function-tools fc)) ;; actually dispatch call
+                                              (output (dispatch function-tools emit fc)) ;; actually dispatch call
                                               (build)))]
                                        ) function-calls))
           _ (reset! resp function-ctx)
@@ -153,9 +160,9 @@
                      (->> output-message-ctx (map #(from-java-coll (.content %))) (flatten)
                          (map #(oget (.outputText %))) (filter some?) (map #(.text %))
                          ))
-          _ (run! println to-print)
+          _ (run! emit to-print)
           response (if (and interactive (empty? function-ctx) (not-empty? to-print))
-                     (do (print "--> ('stop' to stop) ") (flush) (read-line))  "")
+                     (do (emit "--> ('stop' to stop)") (consume))  "")
           input-ctx (if (or (empty? response) (= "stop" response)) [] [(user-prompt response)])
           ]
       (if (and
@@ -164,6 +171,5 @@
             (or (not-empty? input-ctx) (not-empty? function-ctx) (not-empty? reasoning-ctx)))
         (recur (concat context reasoning-ctx function-ctx msg-context input-ctx) (dec iter)))
       ))
-  (println "Done")
-  )
+  (emit "Done")))
 
